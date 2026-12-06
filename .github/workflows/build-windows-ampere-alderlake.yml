@@ -300,6 +300,7 @@ jobs:
                 try { [IO.File]::SetLastWriteTimeUtc((Join-Path $PWD $p[1]), $old); $n++ } catch { }
               } else { $changed.Add($p[1]) }
             }
+            git update-index -q --refresh | Out-Null   # new mtimes would otherwise make ggml's version check report "-dirty"
             Log "mtime reset on $n unchanged files; $($changed.Count) changed/new files since the cached build:"
             $changed | Select-Object -First 50 | ForEach-Object { "    $_" }
             if (-not (Invoke-Configure)) { $fallback = $true }
