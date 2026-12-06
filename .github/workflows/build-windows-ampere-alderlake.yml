@@ -260,8 +260,13 @@ jobs:
           }
           function Invoke-Build {
             Log "build: $($targets -join ' ')"
-            & ninja -C $B -j $env:JOBS @targets | Out-Host; $rc = $LASTEXITCODE
-            Log "build exit $rc"; return ($rc -eq 0)
+            $script:nWorkDone = 0
+            & ninja -C $B -j $env:JOBS @targets | ForEach-Object {
+              if ($_ -match '^\[\d+/\d+\] (Building|Linking) ') { $script:nWorkDone++ }
+              Write-Host $_
+            }
+            $rc = $LASTEXITCODE
+            Log "build exit $rc, $script:nWorkDone compile/link steps run"; return ($rc -eq 0)
           }
 
           # ---- 1. build tree cache
@@ -313,7 +318,8 @@ jobs:
               Out-Gh 'planned_compiles' $nCompile
               if ($nCompile -gt [int]$env:REBUILD_SCCACHE_THRESHOLD) { Log 'many compile steps: restoring sccache too'; Restore-Sccache }
               Start-Sccache
-              if (Invoke-Build) { Out-Gh 'tree_changed' ($(if ($nWork -gt 0) { 'true' } else { 'false' })) }
+              # the dry run over-counts (always-run custom targets make it assume their dependents change)
+              if (Invoke-Build) { Out-Gh 'tree_changed' ($(if ($script:nWorkDone -gt 0) { 'true' } else { 'false' })) }
               else { $fallback = $true }
             }
             if ($fallback) {
