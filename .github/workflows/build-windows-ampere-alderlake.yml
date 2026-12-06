@@ -1,0 +1,423 @@
+# Windows x64 build of llama.cpp tuned for:
+#   GPU: NVIDIA Ampere consumer cards, compute capability 8.6 (RTX 2050, RTX 30xx); 86-real code also runs on 8.9 (RTX 40xx)
+#   CPU: Intel Alder Lake and newer (AVX2 + FMA + F16C + BMI2 + AVX-VNNI, no AVX-512)
+# GGML_NATIVE is OFF on purpose: "native" would target the GitHub runner's CPU (often AVX-512).
+# Compilers: clang-cl for C/C++, nvcc (host compiler cl.exe) for CUDA, Ninja.
+#
+# Two caches, both stored as assets of the service release "build-cache" (no 7-day expiry, unlike the Actions cache):
+#   buildtree-<cfg>-<key>-<time>-<sha>.tar.gz  the whole Ninja build directory of the last successful build.
+#       Restored first; tracked source files whose blob is unchanged since that build get an old mtime, so Ninja
+#       recompiles only what really changed. <key> = toolchain/config hash. Falls back to a clean build on failure.
+#   sccache-<cfg>.tar.gz  sccache local-disk cache, used for clean builds (cold start, toolchain change, fallback).
+name: Build Windows (Ampere sm86 + Alder Lake)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Branch, tag or commit to build (empty = the branch the workflow runs on)'
+        default: ''
+        type: string
+      cuda_version:
+        description: 'CUDA Toolkit version (13.5 = same as the official b13002 Windows CUDA build)'
+        default: '13.5'
+        type: choice
+        options: ['13.5', '13.1']
+      cuda_arch:
+        description: 'CMAKE_CUDA_ARCHITECTURES (86-real = only sm_86 machine code, fastest build)'
+        default: '86-real'
+        type: string
+      build_number:
+        description: 'LLAMA_BUILD_NUMBER shown by --version (the fork has no upstream tags, a shallow clone cannot count commits)'
+        default: '13002'
+        type: string
+      clean_build:
+        description: 'Ignore the cached build tree (sccache is still used)'
+        default: false
+        type: boolean
+      save_cache:
+        description: 'Upload the updated caches at the end'
+        default: true
+        type: boolean
+      publish:
+        description: 'Where to publish the zip'
+        default: 'release'
+        type: choice
+        options: ['release', 'artifact', 'both', 'none']
+
+permissions:
+  contents: write   # release with the zip + cache assets
+
+concurrency:
+  group: build-windows-ampere-alderlake
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 300
+    env:
+      BUILD_DIR: C:/b
+      CUDA_VER: ${{ inputs.cuda_version }}
+      CUDA_ARCH: ${{ inputs.cuda_arch }}
+      BUILD_NUMBER: ${{ inputs.build_number }}
+      IN_CLEAN: ${{ inputs.clean_build }}
+      IN_SAVE: ${{ inputs.save_cache }}
+      JOBS: '4'
+      CACHE_RELEASE: build-cache
+      CACHE_EPOCH: '1'          # bump to invalidate all build trees
+      REBUILD_SCCACHE_THRESHOLD: '30'   # incremental build with more compile steps than this also restores sccache
+      # sccache: local disk, saved as a release asset
+      SCCACHE_DIR: C:\sccache
+      SCCACHE_CACHE_SIZE: 4G
+      SCCACHE_IDLE_TIMEOUT: '0'
+      # seed for the very first clean build when this repo has no sccache asset yet
+      SEED_REPO: vpasichnyk-sde/ampere-alderlake-ik_llama.cpp
+      SEED_RELEASE: sccache-cache
+      SEED_ASSET: sccache-win-cuda13.1.1-86real-faOFF.tar.gz
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+          fetch-depth: 1
+
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+        with:
+          version: v0.20.1
+
+      - name: Install CUDA Toolkit (minimal redist packages)
+        shell: pwsh
+        run: |
+          $v = $env:CUDA_VER
+          # only what the build needs: nvcc + crt + nvvm (compiler), cudart, cublas (+dev), CCCL (CUB), nvml.h
+          $pk = switch ($v) {
+            '13.5' { @('cuda_crt/cuda_crt-windows-x86_64-13.5.37', 'cuda_cudart/cuda_cudart-windows-x86_64-13.5.37',
+                       'cuda_nvcc/cuda_nvcc-windows-x86_64-13.5.37', 'libnvvm/libnvvm-windows-x86_64-13.5.37',
+                       'libcublas/libcublas-windows-x86_64-13.10.0.20', 'cccl/cccl-windows-x86_64-13.3.5.0.6',
+                       'cuda_nvml_dev/cuda_nvml_dev-windows-x86_64-13.5.37') }
+            '13.1' { @('cuda_crt/cuda_crt-windows-x86_64-13.1.80', 'cuda_cudart/cuda_cudart-windows-x86_64-13.1.80',
+                       'cuda_nvcc/cuda_nvcc-windows-x86_64-13.1.80', 'libnvvm/libnvvm-windows-x86_64-13.1.80',
+                       'libcublas/libcublas-windows-x86_64-13.2.0.9', 'cuda_cccl/cuda_cccl-windows-x86_64-13.1.78',
+                       'cuda_nvml_dev/cuda_nvml_dev-windows-x86_64-13.1.68') }
+            default { throw "unsupported CUDA version $v" }
+          }
+          $root = "C:\cuda\v$v"
+          $dl = 'C:\cuda-dl'
+          New-Item -ItemType Directory -Force $root, $dl | Out-Null
+          $a = @('-L', '--fail', '--silent', '--show-error', '--retry', '3', '--parallel', '--parallel-max', '8', '--output-dir', $dl)
+          foreach ($p in $pk) { $a += @('-O', "https://developer.download.nvidia.com/compute/cuda/redist/$p-archive.zip") }
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          & curl.exe @a
+          if ($LASTEXITCODE -ne 0) { throw "CUDA download failed ($LASTEXITCODE)" }
+          "download: {0:N0} MB in {1:N0} s" -f ((Get-ChildItem $dl -File | Measure-Object Length -Sum).Sum / 1MB), $t.Elapsed.TotalSeconds
+          foreach ($z in Get-ChildItem $dl -Filter *.zip) {
+            tar -xf $z.FullName -C $root --strip-components=1
+            if ($LASTEXITCODE -ne 0) { throw "extract $($z.Name) failed" }
+          }
+          Remove-Item -Recurse -Force $dl
+          "download + extract: {0:N0} s" -f $t.Elapsed.TotalSeconds
+          "CUDA_PATH=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDAToolkit_ROOT=$root" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "$root\bin" | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          & "$root\bin\nvcc.exe" --version
+
+      - name: MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Locate clang-cl and Ninja
+        shell: pwsh
+        run: |
+          $cands = @("$env:VCINSTALLDIR\Tools\Llvm\x64\bin\clang-cl.exe", "C:\Program Files\LLVM\bin\clang-cl.exe")
+          $clang = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $clang) { throw "clang-cl not found in: $($cands -join ', ')" }
+          "CLANG_CL=$($clang -replace '\\','/')" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          & $clang --version
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
+          "ninja $(ninja --version) at $((Get-Command ninja).Source)"
+          "cmake: $((Get-Command cmake).Source)"; cmake --version
+          "MSVC $env:VCToolsVersion, Windows SDK $env:WindowsSDKVersion"
+          nvcc --version
+
+      - name: Restore caches, configure, build
+        id: build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          function Log($m) { "[{0,6:N1}s] {1}" -f $sw.Elapsed.TotalSeconds, $m }
+          function Out-Gh($k, $v) { "$k=$v" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8 }
+          $B = $env:BUILD_DIR
+          $repo = $env:GITHUB_REPOSITORY
+          $rel = $env:CACHE_RELEASE
+          $targets = @('llama-server', 'llama-cli', 'llama-bench', 'test-backend-ops')
+          $cfg = "win-cuda$env:CUDA_VER-$($env:CUDA_ARCH -replace '[^\w.]','')"
+          $clangVer = (& $env:CLANG_CL --version | Select-Object -First 1)
+          $keySrc = "epoch=$env:CACHE_EPOCH;cfg=$cfg;clang=$clangVer;msvc=$env:VCToolsVersion;sdk=$env:WindowsSDKVersion"
+          $sha256 = [Security.Cryptography.SHA256]::Create()
+          $key = (([BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($keySrc)))) -replace '-','').Substring(0,10).ToLower()
+          $treePrefix = "buildtree-$cfg-$key-"
+          $scAsset = "sccache-$cfg.tar.gz"
+          Log "tree cache key: $keySrc -> $key"
+          Out-Gh 'job_start' ((Get-Date).ToUniversalTime().ToString('o'))
+          Out-Gh 'cfg' $cfg
+          Out-Gh 'tree_prefix' $treePrefix
+          Out-Gh 'sc_asset' $scAsset
+
+          $cflags = '/clang:-march=alderlake'
+          $cmakeArgs = @('-G', 'Ninja', '-S', '.', '-B', $B,
+            '-DCMAKE_BUILD_TYPE=Release',
+            "-DCMAKE_C_COMPILER=$env:CLANG_CL", "-DCMAKE_CXX_COMPILER=$env:CLANG_CL",
+            "-DCMAKE_C_FLAGS=$cflags", "-DCMAKE_CXX_FLAGS=/EHsc $cflags",
+            '-DCMAKE_C_COMPILER_LAUNCHER=sccache', '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache', '-DCMAKE_CUDA_COMPILER_LAUNCHER=sccache',
+            "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH",
+            '-DCMAKE_CUDA_FLAGS=-diag-suppress=177,221',
+            '-DGGML_CUDA=ON', '-DGGML_CUDA_NCCL=OFF', '-DGGML_CCACHE=OFF',
+            '-DGGML_NATIVE=OFF', '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_FMA=ON', '-DGGML_F16C=ON', '-DGGML_BMI2=ON',
+            '-DGGML_AVX_VNNI=ON', '-DGGML_AVX512=OFF',
+            '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=ON', '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_BUILD_APP=OFF',
+            "-DLLAMA_BUILD_NUMBER=$env:BUILD_NUMBER")
+
+          $script:scFull = $false     # local sccache dir holds the whole cache (restored, seeded or cold) -> may be uploaded
+          $script:scStarted = $false
+          function Restore-Sccache {
+            if ($script:scFull) { return }
+            $script:scFull = $true
+            New-Item -ItemType Directory -Force $env:SCCACHE_DIR, C:\dl | Out-Null
+            gh release download $rel --repo $repo --pattern $scAsset --dir C:\dl --clobber 2>$null
+            if ($LASTEXITCODE -eq 0 -and (Test-Path "C:\dl\$scAsset")) {
+              tar -xzf "C:\dl\$scAsset" -C $env:SCCACHE_DIR; Remove-Item "C:\dl\$scAsset"
+              Out-Gh 'sc_source' 'own'
+            } else {
+              Log "no sccache asset $scAsset yet; trying seed $env:SEED_REPO/$env:SEED_ASSET"
+              gh release download $env:SEED_RELEASE --repo $env:SEED_REPO --pattern $env:SEED_ASSET --dir C:\dl --clobber 2>$null
+              if ($LASTEXITCODE -eq 0 -and (Test-Path "C:\dl\$env:SEED_ASSET")) {
+                tar -xzf "C:\dl\$env:SEED_ASSET" -C $env:SCCACHE_DIR; Remove-Item "C:\dl\$env:SEED_ASSET"
+                Out-Gh 'sc_source' 'seed'
+              } else { Out-Gh 'sc_source' 'cold' }
+            }
+            Out-Gh 'sc_full' 'true'
+            Log ("sccache dir: {0:N0} MB" -f ((Get-ChildItem $env:SCCACHE_DIR -Recurse -File | Measure-Object Length -Sum).Sum / 1MB))
+            if ($script:scStarted) { sccache --stop-server *> $null; $script:scStarted = $false }
+          }
+          function Start-Sccache {
+            if ($script:scStarted) { return }
+            New-Item -ItemType Directory -Force $env:SCCACHE_DIR | Out-Null
+            sccache --start-server; sccache --zero-stats | Out-Null
+            $script:scStarted = $true
+          }
+          function Invoke-Configure { Log 'configure'; & cmake @cmakeArgs; Log "configure exit $LASTEXITCODE"; return ($LASTEXITCODE -eq 0) }
+          function Invoke-Build { Log "build: $($targets -join ' ')"; & ninja -C $B -j $env:JOBS @targets; Log "build exit $LASTEXITCODE"; return ($LASTEXITCODE -eq 0) }
+
+          # ---- 1. build tree cache
+          $mode = 'clean'
+          if ($env:IN_CLEAN -eq 'true') { Log 'clean_build requested: build tree cache ignored' }
+          else {
+            $names = gh release view $rel --repo $repo --json assets --jq '.assets[].name' 2>$null
+            $cand = @($names | Where-Object { $_ -like "$treePrefix*" } | Sort-Object -Descending) | Select-Object -First 1
+            if ($cand) {
+              Log "restoring build tree $cand"
+              New-Item -ItemType Directory -Force C:\dl, $B | Out-Null
+              gh release download $rel --repo $repo --pattern $cand --dir C:\dl --clobber
+              if ($LASTEXITCODE -eq 0) {
+                Log ("downloaded {0:N0} MB" -f ((Get-Item "C:\dl\$cand").Length / 1MB))
+                tar -xzf "C:\dl\$cand" -C $B
+                $ok = $LASTEXITCODE -eq 0
+                Remove-Item "C:\dl\$cand"
+                if ($ok -and (Test-Path "$B/.tree-cache/ls-files.txt") -and (Test-Path "$B/CMakeCache.txt")) { $mode = 'incremental'; Out-Gh 'tree_asset' $cand }
+                else { Log '::warning::build tree archive unusable' }
+              }
+              Log 'build tree restored'
+            } else { Log "no build tree asset with prefix $treePrefix" }
+          }
+
+          $fallback = $false
+          if ($mode -eq 'incremental') {
+            Get-Content "$B/.tree-cache/info.txt" -ErrorAction SilentlyContinue
+            # source files unchanged since the cached build get an old mtime; changed/new ones keep the checkout time
+            $prev = @{}
+            foreach ($l in Get-Content "$B/.tree-cache/ls-files.txt") { $p = $l.Split("`t", 2); if ($p.Count -eq 2) { $prev[$p[1]] = $p[0] } }
+            $old = [datetime]::new(2020, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            $changed = [Collections.Generic.List[string]]::new(); $n = 0
+            foreach ($l in (git -c core.quotepath=off ls-files -s)) {
+              $p = $l.Split("`t", 2)
+              if ($prev[$p[1]] -eq $p[0]) {
+                try { [IO.File]::SetLastWriteTimeUtc((Join-Path $PWD $p[1]), $old); $n++ } catch { }
+              } else { $changed.Add($p[1]) }
+            }
+            Log "mtime reset on $n unchanged files; $($changed.Count) changed/new files since the cached build:"
+            $changed | Select-Object -First 50 | ForEach-Object { "    $_" }
+            if (-not (Invoke-Configure)) { $fallback = $true }
+            else {
+              $dry = & ninja -C $B -n @targets
+              $nCompile = @($dry | Select-String -Pattern 'Building (C|CXX|CUDA|RC) object').Count
+              $nWork = @($dry | Select-String -Pattern 'Building |Linking ').Count
+              Log "ninja plan: $nCompile compile steps, $nWork compile+link steps"
+              $dry | Select-String -Pattern 'Building |Linking ' | Select-Object -First 40 | ForEach-Object { "    $($_.Line)" }
+              Out-Gh 'planned_compiles' $nCompile
+              if ($nCompile -gt [int]$env:REBUILD_SCCACHE_THRESHOLD) { Log 'many compile steps: restoring sccache too'; Restore-Sccache }
+              Start-Sccache
+              if (Invoke-Build) { Out-Gh 'tree_changed' ($(if ($nWork -gt 0) { 'true' } else { 'false' })) }
+              else { $fallback = $true }
+            }
+            if ($fallback) {
+              "::warning::incremental build failed - falling back to a clean build with sccache"
+              Out-Gh 'fallback' 'true'
+              $mode = 'clean'
+              Remove-Item -Recurse -Force $B -ErrorAction SilentlyContinue
+            }
+          }
+          if ($mode -eq 'clean') {
+            Out-Gh 'sc_clean' 'true'
+            Restore-Sccache
+            Start-Sccache
+            if (-not (Invoke-Configure)) { throw 'cmake configure failed' }
+            if (-not (Invoke-Build)) { sccache --show-stats; throw 'build failed' }
+            Out-Gh 'tree_changed' 'true'
+          }
+          Out-Gh 'mode' $mode
+
+          # manifest of the sources this tree was built from (used by the next incremental run)
+          New-Item -ItemType Directory -Force "$B/.tree-cache" | Out-Null
+          git -c core.quotepath=off ls-files -s | Out-File "$B/.tree-cache/ls-files.txt" -Encoding utf8
+          @("commit:  $(git rev-parse HEAD)", "built:   $((Get-Date).ToUniversalTime().ToString('u'))", "mode:    $mode",
+            "key:     $keySrc", "run:     $env:GITHUB_SERVER_URL/$repo/actions/runs/$env:GITHUB_RUN_ID") |
+            Out-File "$B/.tree-cache/info.txt" -Encoding utf8
+          sccache --show-stats
+          Log 'done'
+
+      - name: Package
+        id: pkg
+        shell: pwsh
+        run: |
+          $sha = (git rev-parse --short=9 HEAD).Trim()
+          $date = Get-Date -Format 'yyyyMMdd'
+          $name = "llama-b$env:BUILD_NUMBER-$date-$sha-win-x64-cuda$env:CUDA_VER-sm86-alderlake"
+          $out = "C:/pkg/$name"
+          New-Item -ItemType Directory -Force $out | Out-Null
+          Get-ChildItem "$env:BUILD_DIR/bin" -File | Where-Object { $_.Extension -in '.exe', '.dll' } | Copy-Item -Destination $out
+          # CUDA runtime + cuBLAS (CUDA 13 keeps DLLs in bin\x64)
+          $cudaDlls = Get-ChildItem "$env:CUDA_PATH\bin" -Recurse -File -Include 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll'
+          if (-not $cudaDlls) { throw "CUDA DLLs not found under $env:CUDA_PATH\bin" }
+          $cudaDlls | Copy-Item -Destination $out
+          # OpenMP runtime used by clang-cl builds
+          $omp = @("$env:SystemRoot\System32\libomp140.x86_64.dll") + @(Get-ChildItem "$env:VCINSTALLDIR\Redist" -Recurse -Filter 'libomp140.x86_64.dll' -ErrorAction SilentlyContinue | ForEach-Object FullName)
+          $omp = $omp | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if ($omp) { Copy-Item $omp $out } else { Write-Warning 'libomp140.x86_64.dll not found' }
+          @(
+            "llama.cpp Windows build (fork ${{ github.repository }})",
+            "commit:       $(git rev-parse HEAD)",
+            "build number: b$env:BUILD_NUMBER (upstream base e339c7d = b13002)",
+            "built:        $(Get-Date -Format 'yyyy-MM-dd HH:mm') UTC, run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
+            "build mode:   ${{ steps.build.outputs.mode }} (incremental = cached Ninja tree, clean = full build with sccache)",
+            "CUDA:         $env:CUDA_VER, CMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH",
+            "CPU:          clang-cl -march=alderlake, GGML AVX2+FMA+F16C+BMI2+AVX-VNNI, no AVX-512, GGML_NATIVE=OFF",
+            "compiler:     $((& $env:CLANG_CL --version | Select-Object -First 1)); MSVC $env:VCToolsVersion",
+            "targets:      llama-server, llama-cli, llama-bench, test-backend-ops (shared libs); no HTTPS (LLAMA_OPENSSL=OFF)",
+            "runs on:      NVIDIA compute capability 8.6/8.9; Intel Core 12th gen (Alder Lake) and newer."
+          ) | Out-File "$out/BUILD-INFO.txt" -Encoding utf8
+          Get-ChildItem $out | Format-Table Name, Length -AutoSize | Out-String | Write-Output
+          7z a -tzip -mx=1 -mmt=on "C:/pkg/$name.zip" "$out/*" | Select-Object -Last 2
+          if ($LASTEXITCODE -ne 0) { throw "7z failed" }
+          "zip: {0:N0} MB" -f ((Get-Item "C:/pkg/$name.zip").Length / 1MB)
+          "name=$name" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip=C:/pkg/$name.zip" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha=$sha" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Smoke test (no GPU on the runner, only checks that the exe loads)
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          & "C:/pkg/${{ steps.pkg.outputs.name }}/llama-server.exe" --version
+          "exit $LASTEXITCODE"
+
+      - name: Upload artifact
+        if: inputs.publish == 'artifact' || inputs.publish == 'both'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: ${{ steps.pkg.outputs.zip }}
+          retention-days: 30
+          compression-level: 0
+
+      - name: Publish release
+        if: inputs.publish == 'release' || inputs.publish == 'both'
+        shell: pwsh
+        run: |
+          $tag = "win-sm86-alderlake-b$env:BUILD_NUMBER-${{ steps.pkg.outputs.sha }}"
+          $notes = "C:/pkg/${{ steps.pkg.outputs.name }}/BUILD-INFO.txt"
+          gh release view $tag --repo "${{ github.repository }}" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag "${{ steps.pkg.outputs.zip }}" --repo "${{ github.repository }}" --clobber
+            gh release edit $tag --repo "${{ github.repository }}" --notes-file $notes
+          } else {
+            gh release create $tag "${{ steps.pkg.outputs.zip }}" --repo "${{ github.repository }}" `
+              --target "$(git rev-parse HEAD)" `
+              --title "llama.cpp b$env:BUILD_NUMBER Windows x64 CUDA $env:CUDA_VER sm86 + Alder Lake (${{ steps.pkg.outputs.sha }})" `
+              --notes-file $notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "release publish failed" }
+
+      - name: Save build tree cache
+        if: success() && inputs.save_cache && steps.build.outputs.tree_changed == 'true'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $repo = "${{ github.repository }}"; $rel = $env:CACHE_RELEASE
+          $prefix = "${{ steps.build.outputs.tree_prefix }}"
+          $name = "$prefix$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss'))-${{ steps.pkg.outputs.sha }}.tar.gz"
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          tar -czf "C:\$name" -C $env:BUILD_DIR .
+          if ($LASTEXITCODE -ne 0) { throw "tar failed" }
+          "archive {0}: {1:N0} MB in {2:N0} s" -f $name, ((Get-Item "C:\$name").Length / 1MB), $t.Elapsed.TotalSeconds
+          gh release view $rel --repo $repo *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $rel --repo $repo --prerelease --title 'Build caches (service release, not a build)' `
+              --notes 'Caches for the Windows build workflow: buildtree-* = Ninja build directory of the last successful build, sccache-* = compile cache. Safe to delete: the next build is then a clean or cold one.'
+          }
+          gh release upload $rel "C:\$name" --repo $repo
+          if ($LASTEXITCODE -ne 0) { throw "upload failed" }
+          "uploaded in {0:N0} s" -f $t.Elapsed.TotalSeconds
+          # keep only the newest tree of this configuration
+          $cfgPrefix = "buildtree-${{ steps.build.outputs.cfg }}-"
+          gh release view $rel --repo $repo --json assets --jq '.assets[].name' | Where-Object { $_ -like "$cfgPrefix*" -and $_ -ne $name } |
+            ForEach-Object { "delete old $_"; gh release delete-asset $rel $_ --repo $repo -y }
+
+      - name: Save sccache (also after a failed clean build)
+        if: always() && inputs.save_cache && steps.build.outputs.sc_full == 'true'
+        shell: pwsh
+        continue-on-error: true
+        run: |
+          $repo = "${{ github.repository }}"; $rel = $env:CACHE_RELEASE
+          $asset = "${{ steps.build.outputs.sc_asset }}"
+          $j = sccache --show-stats --stats-format=json | ConvertFrom-Json
+          function Get-Sum($o) { if ($null -eq $o) { 0 } elseif ($o.counts) { [int](($o.counts.PSObject.Properties | ForEach-Object Value | Measure-Object -Sum).Sum) } else { [int]$o } }
+          $hits = Get-Sum $j.stats.cache_hits; $misses = Get-Sum $j.stats.cache_misses; $writes = [int]$j.stats.cache_writes
+          "sccache: hits $hits, misses $misses, writes $writes (source: ${{ steps.build.outputs.sc_source }})"
+          sccache --show-stats
+          sccache --stop-server *> $null
+          if ($writes -eq 0) { "no new cache entries - not re-uploading"; exit 0 }
+          $start = [datetime]::Parse("${{ steps.build.outputs.job_start }}").ToUniversalTime()
+          $files = Get-ChildItem $env:SCCACHE_DIR -Recurse -File
+          $touched = @($files | Where-Object { $_.LastWriteTimeUtc -ge $start }).Count
+          "cache files: $($files.Count), touched by this run: $touched"
+          # after a successful full build every needed entry was hit (sccache refreshes the mtime) or written: drop the rest
+          if ("${{ steps.build.outcome }}" -eq 'success' -and "${{ steps.build.outputs.mode }}" -eq 'clean' -and ($hits -eq 0 -or $touched -gt $writes)) {
+            $stale = @($files | Where-Object { $_.LastWriteTimeUtc -lt $start })
+            "pruning $($stale.Count) entries not used by this build ({0:N0} MB)" -f (($stale | Measure-Object Length -Sum).Sum / 1MB)
+            $stale | Remove-Item -Force
+          }
+          "cache: {0:N0} MB" -f ((Get-ChildItem $env:SCCACHE_DIR -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+          tar -czf "C:\$asset" -C $env:SCCACHE_DIR .
+          "archive: {0:N0} MB" -f ((Get-Item "C:\$asset").Length / 1MB)
+          gh release view $rel --repo $repo *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $rel --repo $repo --prerelease --title 'Build caches (service release, not a build)' `
+              --notes 'Caches for the Windows build workflow: buildtree-* = Ninja build directory of the last successful build, sccache-* = compile cache. Safe to delete: the next build is then a clean or cold one.'
+          }
+          gh release upload $rel "C:\$asset" --repo $repo --clobber
