@@ -1,3 +1,4 @@
+// patch-build timing test (fork only)
 #include "norm.cuh"
 #include "convert.cuh"
 #include <cstdint>
