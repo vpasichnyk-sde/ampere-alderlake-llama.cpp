@@ -180,7 +180,8 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
           $sw = [Diagnostics.Stopwatch]::StartNew()
-          function Log($m) { "[{0,6:N1}s] {1}" -f $sw.Elapsed.TotalSeconds, $m }
+          # functions must not emit pipeline output (it would become their return value): log via Write-Host / Out-Host
+          function Log($m) { Write-Host ("[{0,6:N1}s] {1}" -f $sw.Elapsed.TotalSeconds, $m) }
           function Out-Gh($k, $v) { "$k=$v" | Out-File $env:GITHUB_OUTPUT -Append -Encoding utf8 }
           $B = $env:BUILD_DIR
           $repo = $env:GITHUB_REPOSITORY
@@ -239,7 +240,7 @@ jobs:
           function Start-Sccache {
             if ($script:scStarted) { return }
             New-Item -ItemType Directory -Force $env:SCCACHE_DIR | Out-Null
-            sccache --start-server; sccache --zero-stats | Out-Null
+            sccache --start-server | Out-Host; sccache --zero-stats | Out-Null
             $script:scStarted = $true
           }
           function Initialize-OpenMP {
@@ -252,8 +253,16 @@ jobs:
               Log "libomp pre-seeded from C:\llvm"
             }
           }
-          function Invoke-Configure { Initialize-OpenMP; Log 'configure'; & cmake @cmakeArgs; Log "configure exit $LASTEXITCODE"; return ($LASTEXITCODE -eq 0) }
-          function Invoke-Build { Log "build: $($targets -join ' ')"; & ninja -C $B -j $env:JOBS @targets; Log "build exit $LASTEXITCODE"; return ($LASTEXITCODE -eq 0) }
+          function Invoke-Configure {
+            Initialize-OpenMP; Log 'configure'
+            & cmake @cmakeArgs | Out-Host; $rc = $LASTEXITCODE
+            Log "configure exit $rc"; return ($rc -eq 0)
+          }
+          function Invoke-Build {
+            Log "build: $($targets -join ' ')"
+            & ninja -C $B -j $env:JOBS @targets | Out-Host; $rc = $LASTEXITCODE
+            Log "build exit $rc"; return ($rc -eq 0)
+          }
 
           # ---- 1. build tree cache
           $mode = 'clean'
