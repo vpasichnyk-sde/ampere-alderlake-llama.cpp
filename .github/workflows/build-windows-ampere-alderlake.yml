@@ -109,7 +109,10 @@ jobs:
           $dl = 'C:\cuda-dl'
           New-Item -ItemType Directory -Force $root, $dl | Out-Null
           $a = @('-L', '--fail', '--silent', '--show-error', '--retry', '3', '--parallel', '--parallel-max', '8', '--output-dir', $dl)
-          foreach ($p in $pk) { $a += @('-O', "https://developer.download.nvidia.com/compute/cuda/redist/$p-archive.zip") }
+          foreach ($p in $pk) {
+            $d, $f = $p.Split('/')
+            $a += @('-O', "https://developer.download.nvidia.com/compute/cuda/redist/$d/windows-x86_64/$f-archive.zip")
+          }
           $t = [Diagnostics.Stopwatch]::StartNew()
           & curl.exe @a
           if ($LASTEXITCODE -ne 0) { throw "CUDA download failed ($LASTEXITCODE)" }
