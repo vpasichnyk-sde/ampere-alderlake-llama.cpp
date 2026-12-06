@@ -2,7 +2,8 @@
 #   GPU: NVIDIA Ampere consumer cards, compute capability 8.6 (RTX 2050, RTX 30xx); 86-real code also runs on 8.9 (RTX 40xx)
 #   CPU: Intel Alder Lake and newer (AVX2 + FMA + F16C + BMI2 + AVX-VNNI, no AVX-512)
 # GGML_NATIVE is OFF on purpose: "native" would target the GitHub runner's CPU (often AVX-512).
-# Compilers: clang-cl for C/C++, nvcc (host compiler cl.exe) for CUDA, Ninja.
+# Compilers: clang 22.1.8 (GNU-style driver, as the official Windows CPU build) for C/C++ with LLVM OpenMP,
+# nvcc with host compiler cl.exe for CUDA (as the official CUDA build), Ninja.
 #
 # Two caches, both stored as assets of the service release "build-cache" (no 7-day expiry, unlike the Actions cache):
 #   buildtree-<cfg>-<key>-<time>-<sha>.tar.gz  the whole Ninja build directory of the last successful build.
@@ -64,6 +65,7 @@ jobs:
       IN_CLEAN: ${{ inputs.clean_build }}
       IN_SAVE: ${{ inputs.save_cache }}
       JOBS: '4'
+      LLVM_VER: '22.1.8'
       CACHE_RELEASE: build-cache
       CACHE_EPOCH: '1'          # bump to invalidate all build trees
       REBUILD_SCCACHE_THRESHOLD: '30'   # incremental build with more compile steps than this also restores sccache
@@ -133,14 +135,39 @@ jobs:
         with:
           arch: x64
 
-      - name: Locate clang-cl and Ninja
+      # Same compiler as the official Windows CPU build (release.yml: choco llvm 22.1.8, cmake/x64-windows-llvm.cmake,
+      # GGML_OPENMP_FETCH which requires clang 22). Only the parts the build uses are kept and cached.
+      - name: Cache LLVM
+        id: llvm_cache
+        uses: actions/cache@v4
+        with:
+          path: C:\llvm
+          key: llvm-${{ env.LLVM_VER }}-win64-subset-v1
+
+      - name: Install LLVM
+        if: steps.llvm_cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
-          $cands = @("$env:VCINSTALLDIR\Tools\Llvm\x64\bin\clang-cl.exe", "C:\Program Files\LLVM\bin\clang-cl.exe")
-          $clang = $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $clang) { throw "clang-cl not found in: $($cands -join ', ')" }
-          "CLANG_CL=$($clang -replace '\\','/')" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-          & $clang --version
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          curl.exe -L --fail -sS -o C:\llvm-inst.exe "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VER/LLVM-$env:LLVM_VER-win64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "LLVM download failed" }
+          7z x -y -oC:\llvm C:\llvm-inst.exe | Select-Object -Last 3
+          Remove-Item C:\llvm-inst.exe
+          if (-not (Test-Path C:\llvm\bin\clang.exe)) { Get-ChildItem C:\llvm -Recurse -Depth 1 | Select-Object -First 40 FullName; throw "clang.exe not found after extraction" }
+          "download + extract: {0:N0} s, {1:N0} MB" -f $t.Elapsed.TotalSeconds, ((Get-ChildItem C:\llvm -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+          $keep = 'clang.exe','clang++.exe','lld-link.exe','llvm-ar.exe','llvm-lib.exe','llvm-ranlib.exe','llvm-rc.exe','llvm-mt.exe','llvm-nm.exe'
+          Get-ChildItem C:\llvm\bin -File | Where-Object { $_.Extension -ne '.dll' -and $_.Name -notin $keep } | Remove-Item -Force
+          Get-ChildItem C:\llvm\lib -Directory | Where-Object Name -ne 'clang' | Remove-Item -Recurse -Force
+          Get-ChildItem C:\llvm\lib -File | Where-Object Name -ne 'libomp.lib' | Remove-Item -Force
+          Get-ChildItem C:\llvm | Where-Object { $_.Name -notin 'bin','lib' } | Remove-Item -Recurse -Force
+          "kept: {0:N0} MB" -f ((Get-ChildItem C:\llvm -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
+
+      - name: Locate compilers and Ninja
+        shell: pwsh
+        run: |
+          "CC_PATH=C:/llvm/bin/clang.exe" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          "CXX_PATH=C:/llvm/bin/clang++.exe" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
+          & C:/llvm/bin/clang.exe --version
           if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { choco install ninja -y --no-progress }
           "ninja $(ninja --version) at $((Get-Command ninja).Source)"
           "cmake: $((Get-Command cmake).Source)"; cmake --version
@@ -160,7 +187,7 @@ jobs:
           $rel = $env:CACHE_RELEASE
           $targets = @('llama-server', 'llama-cli', 'llama-bench', 'test-backend-ops')
           $cfg = "win-cuda$env:CUDA_VER-$($env:CUDA_ARCH -replace '[^\w.]','')"
-          $clangVer = (& $env:CLANG_CL --version | Select-Object -First 1)
+          $clangVer = (& $env:CC_PATH --version | Select-Object -First 1)
           $keySrc = "epoch=$env:CACHE_EPOCH;cfg=$cfg;clang=$clangVer;msvc=$env:VCToolsVersion;sdk=$env:WindowsSDKVersion"
           $sha256 = [Security.Cryptography.SHA256]::Create()
           $key = (([BitConverter]::ToString($sha256.ComputeHash([Text.Encoding]::UTF8.GetBytes($keySrc)))) -replace '-','').Substring(0,10).ToLower()
@@ -172,16 +199,17 @@ jobs:
           Out-Gh 'tree_prefix' $treePrefix
           Out-Gh 'sc_asset' $scAsset
 
-          $cflags = '/clang:-march=alderlake'
+          # CPU: GNU-style clang like the official build; the GGML_* ISA options below are exactly those of the official
+          # runtime-selected ggml-cpu-alderlake variant (SSE42 AVX F16C FMA AVX2 BMI2 AVX_VNNI) and apply to ggml-cpu only.
           $cmakeArgs = @('-G', 'Ninja', '-S', '.', '-B', $B,
             '-DCMAKE_BUILD_TYPE=Release',
-            "-DCMAKE_C_COMPILER=$env:CLANG_CL", "-DCMAKE_CXX_COMPILER=$env:CLANG_CL",
-            "-DCMAKE_C_FLAGS=$cflags", "-DCMAKE_CXX_FLAGS=/EHsc $cflags",
+            "-DCMAKE_C_COMPILER=$env:CC_PATH", "-DCMAKE_CXX_COMPILER=$env:CXX_PATH",
+            '-DGGML_OPENMP=ON', '-DGGML_OPENMP_FETCH=ON',
             '-DCMAKE_C_COMPILER_LAUNCHER=sccache', '-DCMAKE_CXX_COMPILER_LAUNCHER=sccache', '-DCMAKE_CUDA_COMPILER_LAUNCHER=sccache',
             "-DCMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH",
             '-DCMAKE_CUDA_FLAGS=-diag-suppress=177,221',
             '-DGGML_CUDA=ON', '-DGGML_CUDA_NCCL=OFF', '-DGGML_CCACHE=OFF',
-            '-DGGML_NATIVE=OFF', '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_FMA=ON', '-DGGML_F16C=ON', '-DGGML_BMI2=ON',
+            '-DGGML_NATIVE=OFF', '-DGGML_SSE42=ON', '-DGGML_AVX=ON', '-DGGML_AVX2=ON', '-DGGML_FMA=ON', '-DGGML_F16C=ON', '-DGGML_BMI2=ON',
             '-DGGML_AVX_VNNI=ON', '-DGGML_AVX512=OFF',
             '-DLLAMA_OPENSSL=OFF', '-DLLAMA_BUILD_TESTS=ON', '-DLLAMA_BUILD_EXAMPLES=OFF', '-DLLAMA_BUILD_APP=OFF',
             "-DLLAMA_BUILD_NUMBER=$env:BUILD_NUMBER")
@@ -214,7 +242,17 @@ jobs:
             sccache --start-server; sccache --zero-stats | Out-Null
             $script:scStarted = $true
           }
-          function Invoke-Configure { Log 'configure'; & cmake @cmakeArgs; Log "configure exit $LASTEXITCODE"; return ($LASTEXITCODE -eq 0) }
+          function Initialize-OpenMP {
+            # GGML_OPENMP_FETCH would download the 450 MB LLVM installer again just for libomp; the cached LLVM has it
+            $omp = "$B/_deps/llvm-openmp-$env:LLVM_VER-x64"
+            $h = Get-ChildItem C:\llvm\lib\clang -Recurse -Filter omp.h -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not (Test-Path "$omp/lib/libomp.lib") -and $h -and (Test-Path C:\llvm\lib\libomp.lib) -and (Test-Path C:\llvm\bin\libomp.dll)) {
+              New-Item -ItemType Directory -Force "$omp/lib", "$omp/bin", "$omp/include" | Out-Null
+              Copy-Item C:\llvm\lib\libomp.lib "$omp/lib/"; Copy-Item C:\llvm\bin\libomp.dll "$omp/bin/"; Copy-Item $h.FullName "$omp/include/"
+              Log "libomp pre-seeded from C:\llvm"
+            }
+          }
+          function Invoke-Configure { Initialize-OpenMP; Log 'configure'; & cmake @cmakeArgs; Log "configure exit $LASTEXITCODE"; return ($LASTEXITCODE -eq 0) }
           function Invoke-Build { Log "build: $($targets -join ' ')"; & ninja -C $B -j $env:JOBS @targets; Log "build exit $LASTEXITCODE"; return ($LASTEXITCODE -eq 0) }
 
           # ---- 1. build tree cache
@@ -308,10 +346,9 @@ jobs:
           $cudaDlls = Get-ChildItem "$env:CUDA_PATH\bin" -Recurse -File -Include 'cudart64_*.dll','cublas64_*.dll','cublasLt64_*.dll'
           if (-not $cudaDlls) { throw "CUDA DLLs not found under $env:CUDA_PATH\bin" }
           $cudaDlls | Copy-Item -Destination $out
-          # OpenMP runtime used by clang-cl builds
-          $omp = @("$env:SystemRoot\System32\libomp140.x86_64.dll") + @(Get-ChildItem "$env:VCINSTALLDIR\Redist" -Recurse -Filter 'libomp140.x86_64.dll' -ErrorAction SilentlyContinue | ForEach-Object FullName)
-          $omp = $omp | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
-          if ($omp) { Copy-Item $omp $out } else { Write-Warning 'libomp140.x86_64.dll not found' }
+          # LLVM OpenMP runtime (libomp.dll, copied to bin by GGML_OPENMP_FETCH) + its license
+          if (-not (Test-Path "$out/libomp.dll")) { Write-Warning 'libomp.dll missing in bin' }
+          Copy-Item "$env:BUILD_DIR/bin/LICENSE-LLVM-OpenMP" $out -ErrorAction SilentlyContinue
           @(
             "llama.cpp Windows build (fork ${{ github.repository }})",
             "commit:       $(git rev-parse HEAD)",
@@ -319,8 +356,8 @@ jobs:
             "built:        $(Get-Date -Format 'yyyy-MM-dd HH:mm') UTC, run ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}",
             "build mode:   ${{ steps.build.outputs.mode }} (incremental = cached Ninja tree, clean = full build with sccache)",
             "CUDA:         $env:CUDA_VER, CMAKE_CUDA_ARCHITECTURES=$env:CUDA_ARCH",
-            "CPU:          clang-cl -march=alderlake, GGML AVX2+FMA+F16C+BMI2+AVX-VNNI, no AVX-512, GGML_NATIVE=OFF",
-            "compiler:     $((& $env:CLANG_CL --version | Select-Object -First 1)); MSVC $env:VCToolsVersion",
+            "CPU:          ggml-cpu with the official alderlake variant ISA set (SSE4.2 AVX F16C FMA AVX2 BMI2 AVX-VNNI, no AVX-512), GGML_NATIVE=OFF, LLVM OpenMP",
+            "compiler:     $((& $env:CC_PATH --version | Select-Object -First 1)) (C/C++); nvcc $env:CUDA_VER with MSVC $env:VCToolsVersion (CUDA)",
             "targets:      llama-server, llama-cli, llama-bench, test-backend-ops (shared libs); no HTTPS (LLAMA_OPENSSL=OFF)",
             "runs on:      NVIDIA compute capability 8.6/8.9; Intel Core 12th gen (Alder Lake) and newer."
           ) | Out-File "$out/BUILD-INFO.txt" -Encoding utf8
